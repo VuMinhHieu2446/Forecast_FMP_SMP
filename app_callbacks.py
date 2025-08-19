@@ -1,4 +1,3 @@
-
 # --- START OF FILE app_callbacks.py ---
 
 import dash
@@ -6,29 +5,15 @@ from dash import dcc, html, Input, Output, State, dash_table
 import plotly.graph_objs as go
 import pandas as pd
 import numpy as np
-from sklearn.linear_model import LinearRegression
-from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_percentage_error
-from sklearn.preprocessing import PolynomialFeatures, MinMaxScaler
-from sklearn.impute import SimpleImputer  # Để xử lý NaN
+from sklearn.impute import SimpleImputer
 import base64
 import io
 from datetime import datetime, timedelta
-import traceback  # For detailed error logging
-import os  # For checking model file existence
-import json  # For loading feature list
+import traceback
+import os
+import json
 
-# --- LSTM and GPR Specific Imports ---
-try:
-    from keras.models import Sequential, load_model
-    from keras.layers import LSTM, Dense
-    KERAS_AVAILABLE = True
-except ImportError:
-    print("WARNING (Callbacks): Keras/TensorFlow not found. LSTM model logic will be unavailable.")
-    Sequential, LSTM, Dense, load_model = None, None, None, None
-    KERAS_AVAILABLE = False
-
-# Import for GPR
 from sklearn.gaussian_process import GaussianProcessRegressor
 from sklearn.gaussian_process.kernels import RBF, Matern, RationalQuadratic
 from sklearn.preprocessing import StandardScaler
@@ -68,8 +53,9 @@ class AppCallbacks:
             [Output('prediction-data-main', 'data'), Output('statistics-display', 'value', allow_duplicate=True), Output('export-button', 'disabled')],
             [Input('predict-button', 'n_clicks')],
             [State('filtered-data-main', 'data'), State('stored-data-main', 'data'),
-             State('forecast-days-input', 'value'), State('model-selector', 'value'),
-             State('statistics-display', 'value'), State('predict-series-selector', 'value')],
+             State('forecast-days-input', 'value'), State('future-forecast-days-input', 'value'),
+             State('model-selector', 'value'), State('statistics-display', 'value'),
+             State('predict-series-selector', 'value')],
             prevent_initial_call=True
         )(self.make_prediction_multi_series)
 
@@ -90,7 +76,6 @@ class AppCallbacks:
             prevent_initial_call=True
         )(self.export_prediction_results)
 
-    # --- Helper Methods ---
     def build_load_figure(self, data_json, selected_display_series=['load']):
         fig = go.Figure()
         
@@ -113,27 +98,34 @@ class AppCallbacks:
                 
                 df['datetime'] = pd.to_datetime(df['datetime'])
 
-                historical_data_full = df[df.get('type') == 'historical'].copy() if 'type' in df.columns else df.copy()
+                historical_data = df[df.get('type') == 'historical'].copy() if 'type' in df.columns else df.copy()
+                forecast_data = df[df.get('type') == 'forecast'].copy() if 'type' in df.columns else pd.DataFrame()
 
                 for series_key in selected_display_series:
                     # Plot Actual Data
                     if series_key in actual_series_styles:
                         style = actual_series_styles[series_key]
-                        if not historical_data_full.empty and series_key in historical_data_full.columns and not historical_data_full[series_key].isnull().all():
+                        if not historical_data.empty and series_key in historical_data.columns and not historical_data[series_key].isnull().all():
                             fig.add_trace(go.Scatter(
-                                x=historical_data_full['datetime'], y=historical_data_full[series_key],
+                                x=historical_data['datetime'], y=historical_data[series_key],
                                 mode='lines', name=f"Actual {style['name']}", line=dict(color=style['color'])
                             ))
 
-                    # Plot Predicted Data (Model Fit only)
+                    # Plot Predicted Data (Model Fit)
                     if series_key in predicted_series_styles:
                         pred_style = predicted_series_styles[series_key]
                         predicted_col_name = f"{series_key}_predicted"
-
-                        if predicted_col_name in historical_data_full.columns and not historical_data_full[predicted_col_name].isnull().all():
+                        if predicted_col_name in historical_data.columns and not historical_data[predicted_col_name].isnull().all():
                             fig.add_trace(go.Scatter(
-                                x=historical_data_full['datetime'], y=historical_data_full[predicted_col_name],
+                                x=historical_data['datetime'], y=historical_data[predicted_col_name],
                                 mode='lines', name=f"Model Fit ({pred_style['name']})", line=dict(color=pred_style['fit_color'], dash='dash')
+                            ))
+
+                        # Plot Forecast Data
+                        if not forecast_data.empty and predicted_col_name in forecast_data.columns and not forecast_data[predicted_col_name].isnull().all():
+                            fig.add_trace(go.Scatter(
+                                x=forecast_data['datetime'], y=forecast_data[predicted_col_name],
+                                mode='lines', name=f"Forecast ({pred_style['name']})", line=dict(color=pred_style['fit_color'], dash='dot')
                             ))
                 
                 fig.update_layout(
@@ -273,7 +265,7 @@ class AppCallbacks:
             traceback.print_exc()
             return None
 
-    def make_prediction_multi_series(self, n_clicks, filtered_data_json, stored_data_json, forecast_days, model_type, stats_text, series_to_predict):
+    def make_prediction_multi_series(self, n_clicks, filtered_data_json, stored_data_json, forecast_days, future_forecast_days, model_type, stats_text, series_to_predict):
         if n_clicks is None or (filtered_data_json is None and stored_data_json is None):
             return None, stats_text, True
         
@@ -293,18 +285,15 @@ class AppCallbacks:
             if 'load' not in df_train_input.columns or df_train_input['load'].isnull().all():
                 raise ValueError("Mandatory 'load' column is missing or contains no valid data.")
             
-            if model_type == 'lstm' and not KERAS_AVAILABLE:
-                raise ValueError("LSTM selected but Keras/TensorFlow is not installed.")
-            
             if model_type == 'gpr':
                 target_series_names = ['fmp', 'smp']
                 df_hist_combined_predictions = df_train_input.copy()
+                df_forecast_combined = pd.DataFrame()
                 
-                # Tái tạo đặc trưng từ predict.py
-                def create_gpr_features(df, target_series_name):
+                def create_gpr_features(df, target_series_name, is_forecast=False, last_timestamp=None, future_points=0):
                     df_out = df.copy()
-                    n = len(df_out)
-                    time_idx = np.arange(1, n + 1)
+                    n = len(df_out) if not is_forecast else future_points
+                    time_idx = np.arange(1, n + 1) if not is_forecast else np.arange(n) + len(df_train_input) + 1
                     segment_length = 48
                     hour_of_day = ((time_idx - 1) // 2) % 24 + 1
                     time_in_day = ((time_idx - 1) % segment_length) + 1
@@ -312,13 +301,25 @@ class AppCallbacks:
                     df_out['hour_cos'] = np.cos(2 * np.pi * hour_of_day / 24)
                     df_out['daily_sin'] = np.sin(2 * np.pi * time_in_day / segment_length)
                     df_out['daily_cos'] = np.cos(2 * np.pi * time_in_day / segment_length)
-                    df_out['lag_1'] = df_out[target_series_name].shift(1)
-                    df_out['lag_24'] = df_out[target_series_name].shift(24)
-                    df_out['rolling_mean'] = df_out[target_series_name].rolling(window=12).mean()
-                    df_out['rolling_std'] = df_out[target_series_name].rolling(window=12).std()
-                    df_out['load_lag'] = df_out['load'].shift(1)
-                    df_out['load_smooth'] = df_out['load'].rolling(window=12).mean()
-                    df_out['load_time_int'] = df_out['load'] * df_out['daily_sin']
+                    
+                    if is_forecast:
+                        df_out['datetime'] = [last_timestamp + timedelta(minutes=30 * i) for i in range(future_points)]
+                        df_out[target_series_name] = np.nan
+                        for lag in [1, 24]:
+                            df_out[f'lag_{lag}'] = df_train_input[target_series_name].iloc[-lag] if len(df_train_input) >= lag else np.nan
+                        df_out['rolling_mean'] = df_train_input[target_series_name].iloc[-12:].mean() if len(df_train_input) >= 12 else np.nan
+                        df_out['rolling_std'] = df_train_input[target_series_name].iloc[-12:].std() if len(df_train_input) >= 12 else np.nan
+                        df_out['load_lag'] = df_train_input['load'].iloc[-1] if len(df_train_input) >= 1 else np.nan
+                        df_out['load_smooth'] = df_train_input['load'].iloc[-12:].mean() if len(df_train_input) >= 12 else np.nan
+                        df_out['load_time_int'] = df_out['load_lag'] * df_out['daily_sin']
+                    else:
+                        df_out['lag_1'] = df_out[target_series_name].shift(1)
+                        df_out['lag_24'] = df_out[target_series_name].shift(24)
+                        df_out['rolling_mean'] = df_out[target_series_name].rolling(window=12).mean()
+                        df_out['rolling_std'] = df_out[target_series_name].rolling(window=12).std()
+                        df_out['load_lag'] = df_out['load'].shift(1)
+                        df_out['load_smooth'] = df_out['load'].rolling(window=12).mean()
+                        df_out['load_time_int'] = df_out['load'] * df_out['daily_sin']
                     return df_out
                 
                 all_features = ['load', 'hour_sin', 'hour_cos', 'daily_sin', 'daily_cos',
@@ -330,10 +331,9 @@ class AppCallbacks:
                         model_perf_summary_text += f"Series '{target_series_name.upper()}': missing or contains no valid data. Skipped.\n"
                         continue
                     
-                    # Tạo đặc trưng
-                    df_train_input_featured = create_gpr_features(df_train_input, target_series_name)
+                    df_model_train = df_train_input.copy()
+                    df_model_train_featured = create_gpr_features(df_model_train, target_series_name)
                     
-                    # Tải danh sách đặc trưng từ file JSON
                     gpr_features_file = f"gpr_features_{target_series_name}.json"
                     if not os.path.exists(gpr_features_file):
                         model_perf_summary_text += f"Series '{target_series_name.upper()}': GPR features file '{gpr_features_file}' not found. Please run predict.py.\n"
@@ -342,13 +342,11 @@ class AppCallbacks:
                     with open(gpr_features_file, 'r') as f:
                         final_features = json.load(f)
                     
-                    # Kiểm tra xem tất cả đặc trưng cần thiết có trong all_features
                     if not all(f in all_features for f in final_features):
                         model_perf_summary_text += f"Series '{target_series_name.upper()}': Some required features {final_features} not found in available features {all_features}.\n"
                         continue
                     
-                    # Tạo dữ liệu với các đặc trưng đã chọn
-                    df_model_train = df_train_input_featured[['datetime', target_series_name] + final_features].dropna()
+                    df_model_train = df_model_train_featured[['datetime', target_series_name] + final_features].dropna()
                     if len(df_model_train) < 48:
                         model_perf_summary_text += f"Series '{target_series_name.upper()}': Not enough data (found {len(df_model_train)}, need min 48).\n"
                         continue
@@ -356,11 +354,9 @@ class AppCallbacks:
                     X_train = df_model_train[final_features].values
                     y_train = df_model_train[target_series_name].values
                     
-                    # Sử dụng SimpleImputer để điền NaN trong X_train
                     imputer = SimpleImputer(strategy='mean')
                     X_train = imputer.fit_transform(X_train)
                     
-                    # Tải mô hình GPR đã lưu
                     gpr_model_file = f"best_gpr_model_{target_series_name}.joblib"
                     if not os.path.exists(gpr_model_file):
                         model_perf_summary_text += f"Series '{target_series_name.upper()}': GPR model file '{gpr_model_file}' not found. Please run predict.py.\n"
@@ -368,105 +364,53 @@ class AppCallbacks:
                     
                     model = load(gpr_model_file)
                     
-                    # Dự đoán trên dữ liệu lịch sử (model fit)
                     hist_fit_predictions = model.predict(X_train)
                     df_hist_combined_predictions[f'{target_series_name}_predicted'] = np.nan
                     df_hist_combined_predictions.loc[df_model_train.index, f'{target_series_name}_predicted'] = hist_fit_predictions
                     
-                    # Tính toán chỉ số hiệu suất trên 48 giá trị cuối
                     r2 = r2_score(y_train, hist_fit_predictions)
                     rmse = np.sqrt(mean_squared_error(y_train, hist_fit_predictions))
-                    y_train_last_48 = y_train[-48:]
-                    hist_fit_predictions_last_48 = hist_fit_predictions[-48:]
-                    non_zero_mask = y_train_last_48 != 0
+                    
+                    num_values = forecast_days * 48
+                    if len(y_train) < num_values:
+                        model_perf_summary_text += f"Series '{target_series_name.upper()}': Not enough data for {forecast_days} days (need {num_values} values, found {len(y_train)}).\n"
+                        continue
+                    
+                    y_train_last_x = y_train[-num_values:]
+                    hist_fit_predictions_last_x = hist_fit_predictions[-num_values:]
+                    
+                    non_zero_mask = y_train_last_x != 0
                     mape_str = "N/A"
                     if np.any(non_zero_mask):
-                        mape = mean_absolute_percentage_error(y_train_last_48[non_zero_mask], hist_fit_predictions_last_48[non_zero_mask]) * 100
+                        mape = mean_absolute_percentage_error(y_train_last_x[non_zero_mask], hist_fit_predictions_last_x[non_zero_mask]) * 100
                         mape_str = f"{mape:.2f}%"
                     
-                    model_perf_summary_text += f"Series '{target_series_name.upper()}': R²={r2:.3f}, RMSE={rmse:.2f}, MAPE (last 48 values)={mape_str}\n"
+                    model_perf_summary_text += f"Series '{target_series_name.upper()}': R²={r2:.3f}, RMSE={rmse:.2f}, MAPE (last {forecast_days} days)={mape_str}\n"
+                    
+                    # Future Forecast
+                    if future_forecast_days and future_forecast_days > 0:
+                        future_points = future_forecast_days * 48
+                        last_timestamp = df_train_input['datetime'].max()
+                        df_future = pd.DataFrame({'datetime': [last_timestamp + timedelta(minutes=30 * i) for i in range(future_points)]})
+                        df_future['load'] = df_train_input['load'].iloc[-1]  # Use last known load value
+                        df_future_featured = create_gpr_features(df_future, target_series_name, is_forecast=True, last_timestamp=last_timestamp, future_points=future_points)
+                        X_future = df_future_featured[final_features].values
+                        X_future = imputer.transform(X_future)  # Use same imputer
+                        future_predictions = model.predict(X_future)
+                        df_future[f'{target_series_name}_predicted'] = future_predictions
+                        df_future['type'] = 'forecast'
+                        df_future = df_future[['datetime', f'{target_series_name}_predicted', 'type']]
+                        df_forecast_combined = pd.concat([df_forecast_combined, df_future], ignore_index=True)
                 
                 df_hist_combined_predictions['type'] = 'historical'
+                df_combined = pd.concat([df_hist_combined_predictions, df_forecast_combined], ignore_index=True)
                 model_perf_summary_text += "--------------------------"
                 
                 updated_stats_text = f"{base_stats_text_part}{model_perf_summary_text}"
-                return df_hist_combined_predictions.to_json(date_format='iso', orient='split'), updated_stats_text, False
+                return df_combined.to_json(date_format='iso', orient='split'), updated_stats_text, False
             
             else:
-                if model_type in ['linear', 'polynomial', 'ml_random_forest']:
-                    series_to_predict = [s for s in series_to_predict if s in df_train_input.columns and not df_train_input[s].isnull().all()]
-                    if not series_to_predict:
-                        raise ValueError("No valid series selected for Sklearn model prediction.")
-                
-                def create_time_features(df):
-                    df_out = df.copy()
-                    df_out['time_numeric'] = (df_out['datetime'] - df_out['datetime'].min()).dt.total_seconds() / (24 * 3600)
-                    df_out['hour'] = df_out['datetime'].dt.hour
-                    df_out['day_of_week'] = df_out['datetime'].dt.dayofweek
-                    df_out['month'] = df_out['datetime'].dt.month
-                    return df_out
-                
-                df_train_input_featured = create_time_features(df_train_input)
-                
-                if model_type == 'time_series_regression':
-                    features = ['time_numeric']
-                else:
-                    features = ['time_numeric', 'hour', 'day_of_week', 'month']
-                
-                df_hist_combined_predictions = df_train_input.copy()
-                
-                for target_series_name in series_to_predict:
-                    if target_series_name not in df_train_input.columns or df_train_input[target_series_name].isnull().all():
-                        model_perf_summary_text += f"Series '{target_series_name.upper()}': not in data or all NaNs. Skipped for Sklearn.\n"
-                        continue
-                    
-                    df_model_train = df_train_input_featured[['datetime', target_series_name] + features].dropna(subset=[target_series_name] + features).copy()
-                    if len(df_model_train) < 10: 
-                        model_perf_summary_text += f"Series '{target_series_name.upper()}': Not enough data (found {len(df_model_train)}, need min 10). Skipped for Sklearn.\n"
-                        continue
-
-                    X_train = df_model_train[features]
-                    y_train = df_model_train[target_series_name]
-                    
-                    if y_train.nunique() < 2:
-                        model_perf_summary_text += f"Series '{target_series_name.upper()}': Skipped (constant value '{y_train.iloc[0]}' in training data).\n"
-                        df_hist_combined_predictions[f'{target_series_name}_predicted'] = np.nan
-                        continue
-                    
-                    poly_transformer = None
-                    model = None 
-                    if model_type == 'polynomial':
-                        poly_transformer = PolynomialFeatures(degree=2, include_bias=False)
-                        X_train_poly = poly_transformer.fit_transform(X_train)
-                        model = LinearRegression().fit(X_train_poly, y_train)
-                        hist_fit_predictions = model.predict(X_train_poly)
-                    elif model_type == 'ml_random_forest':
-                        model = RandomForestRegressor(n_estimators=50, random_state=42, n_jobs=-1).fit(X_train, y_train)
-                        hist_fit_predictions = model.predict(X_train)
-                    else: 
-                        model = LinearRegression().fit(X_train, y_train)
-                        hist_fit_predictions = model.predict(X_train)
-                    
-                    temp_hist_preds_df = pd.DataFrame({
-                        'datetime': df_model_train['datetime'],
-                        f'{target_series_name}_predicted': hist_fit_predictions
-                    })
-                    df_hist_combined_predictions = pd.merge(df_hist_combined_predictions, temp_hist_preds_df, on='datetime', how='left')
-
-                    r2 = r2_score(y_train, hist_fit_predictions)
-                    rmse = np.sqrt(mean_squared_error(y_train, hist_fit_predictions))
-                    non_zero_mask = y_train != 0
-                    mape_str = "N/A"
-                    if np.any(non_zero_mask):
-                        mape = mean_absolute_percentage_error(y_train[non_zero_mask], hist_fit_predictions[non_zero_mask]) * 100
-                        mape_str = f"{mape:.2f}%"
-                    
-                    model_perf_summary_text += f"Series '{target_series_name.upper()}': R²={r2:.3f}, RMSE={rmse:.2f}, MAPE={mape_str}\n"
-
-                df_hist_combined_predictions['type'] = 'historical'
-                model_perf_summary_text += "--------------------------"
-                updated_stats_text = f"{base_stats_text_part}{model_perf_summary_text}"
-                return df_hist_combined_predictions.to_json(date_format='iso', orient='split'), updated_stats_text, False
+                raise ValueError(f"Model type '{model_type}' not supported. Only 'gpr' is allowed.")
         
         except Exception as e:
             tb_str = traceback.format_exc()
@@ -483,7 +427,7 @@ class AppCallbacks:
         active_series = selected_display_series if selected_display_series else ['load'] 
 
         if trigger_id == 'prediction-data-main' and prediction_json:
-                return self.build_load_figure(prediction_json, active_series)
+            return self.build_load_figure(prediction_json, active_series)
         
         data_to_plot_json = filtered_json or stored_json
         return self.build_load_figure(data_to_plot_json, active_series)
@@ -496,27 +440,29 @@ class AppCallbacks:
                     return html.P("No prediction data available.", className="text-muted small")
 
                 df['datetime'] = pd.to_datetime(df['datetime'])
-                forecast_df_base = df[df.get('type') == 'historical'].copy()  # Chỉ hiển thị model fit
-                if forecast_df_base.empty:
-                    return html.P("No historical prediction data available.", className="text-muted small")
+                historical_df = df[df.get('type') == 'historical'].copy()
+                forecast_df = df[df.get('type') == 'forecast'].copy()
 
-                forecast_df_base['Time'] = forecast_df_base['datetime'].dt.strftime('%d/%m/%Y %H:%M')
-                
                 display_cols_data = [{'name': 'Time', 'id': 'Time'}]
-                
-                predicted_series_found_in_forecast = False
+                predicted_series_found = False
+
                 for series_key in ['load', 'smp', 'fmp']: 
                     predicted_col_name = f"{series_key}_predicted"
-                    if predicted_col_name in forecast_df_base.columns and not forecast_df_base[predicted_col_name].isnull().all():
+                    if predicted_col_name in historical_df.columns and not historical_df[predicted_col_name].isnull().all():
                         col_label = f"Model Fit {series_key.upper()}"
                         display_cols_data.append({'name': col_label, 'id': predicted_col_name, 'type': 'numeric', 'format': {'specifier': ',.1f'}})
-                        predicted_series_found_in_forecast = True
+                        predicted_series_found = True
+                    if predicted_col_name in forecast_df.columns and not forecast_df[predicted_col_name].isnull().all():
+                        col_label = f"Forecast {series_key.upper()}"
+                        display_cols_data.append({'name': col_label, 'id': predicted_col_name, 'type': 'numeric', 'format': {'specifier': ',.1f'}})
+                        predicted_series_found = True
                 
-                if not predicted_series_found_in_forecast:
-                    return html.P("No model fit predictions available for any series.", className="text-muted small")
+                if not predicted_series_found:
+                    return html.P("No model fit or forecast data available for any series.", className="text-muted small")
 
+                df['Time'] = df['datetime'].dt.strftime('%d/%m/%Y %H:%M')
                 columns_for_table_records = ['Time'] + [col['id'] for col in display_cols_data if col['id'] != 'Time']
-                table_data_records = forecast_df_base[columns_for_table_records].to_dict('records')
+                table_data_records = df[columns_for_table_records].to_dict('records')
 
                 return dash_table.DataTable(
                     data=table_data_records, columns=display_cols_data,
@@ -539,6 +485,8 @@ class AppCallbacks:
             output_stream = io.BytesIO()
             with pd.ExcelWriter(output_stream, engine='xlsxwriter') as writer:
                 hist_df = df_full[df_full.get('type') == 'historical'].copy()
+                forecast_df = df_full[df_full.get('type') == 'forecast'].copy()
+                
                 if not hist_df.empty:
                     hist_export_cols = {'datetime': 'Timestamp'}
                     for series_key in ['load', 'smp', 'fmp']:
@@ -546,10 +494,18 @@ class AppCallbacks:
                             hist_export_cols[series_key] = f'Actual_{series_key.upper()}'
                         if f'{series_key}_predicted' in hist_df.columns and not hist_df[f'{series_key}_predicted'].isnull().all():
                             hist_export_cols[f'{series_key}_predicted'] = f'ModelFit_{series_key.upper()}'
-                    
                     hist_df_export = hist_df[list(c for c in hist_export_cols.keys() if c in hist_df.columns)].rename(columns=hist_export_cols)
                     if not hist_df_export.empty:
-                            hist_df_export.to_excel(writer, sheet_name="Historical_Data_and_Fits", index=False)
+                        hist_df_export.to_excel(writer, sheet_name="Historical_Data_and_Fits", index=False)
+                
+                if not forecast_df.empty:
+                    forecast_export_cols = {'datetime': 'Timestamp'}
+                    for series_key in ['load', 'smp', 'fmp']:
+                        if f'{series_key}_predicted' in forecast_df.columns and not forecast_df[f'{series_key}_predicted'].isnull().all():
+                            forecast_export_cols[f'{series_key}_predicted'] = f'Forecast_{series_key.upper()}'
+                    forecast_df_export = forecast_df[list(c for c in forecast_export_cols.keys() if c in forecast_df.columns)].rename(columns=forecast_export_cols)
+                    if not forecast_df_export.empty:
+                        forecast_df_export.to_excel(writer, sheet_name="Future_Forecast", index=False)
             
             output_stream.seek(0)
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")

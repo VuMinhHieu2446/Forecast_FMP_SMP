@@ -32,20 +32,8 @@ class AppLayout:
         default_filter_end_date = datetime.now().date()
         
         model_options = [
-            {"label": "Linear Regression", "value": "linear"},
-            {"label": "Time Series Regression (y=f(t))", "value": "time_series_regression"},
-            {"label": "Polynomial Regression", "value": "polynomial"},
-            {"label": "Random Forest", "value": "ml_random_forest"},
-            {"label": "LSTM", "value": "lstm"}, 
             {"label": "Gaussian Process Regression", "value": "gpr"}
         ]
-        
-        if not KERAS_AVAILABLE:
-            model_options[4]['disabled'] = True
-            model_options[4]['label'] = "LSTM (tensorflow/keras not installed)"
-        else:
-            model_options[4]['label'] = "LSTM (Uses lstm_model.h5 if compatible, else trains new)"
-
 
         return dbc.Container([
             dbc.Row(dbc.Col(html.H3("Time Series Forecasting - Multi-Series Prediction", className="my-3 text-center", style={'font-weight':'bold'}), width=12)),
@@ -63,10 +51,12 @@ class AppLayout:
                                 dbc.Checklist(id='predict-series-selector', options=[{'label': 'Load', 'value': 'load', 'disabled': True}], value=['load'], inline=True, className="mb-2"),
                                 html.Hr(),
                                 dbc.Label("Prediction Model Type:"),
-                                dcc.Markdown("*(LSTM predicts all available series, or specific set if using pre-trained)*", style={'font-size':'0.8rem'}),
-                                dbc.Select(id='model-selector', options=model_options, value="linear", className="mb-2"),
-                                dbc.Label("Forecast Days:"),
-                                dbc.Input(id="forecast-days-input", type="number", value=7, min=1, max=90, step=1, className="mb-2"),
+                                dcc.Markdown("*(GPR predicts specific series based on pre-trained models)*", style={'font-size':'0.8rem'}),
+                                dbc.Select(id='model-selector', options=model_options, value="gpr", className="mb-2"),
+                                dbc.Label("Historical Days for Metrics:"),
+                                dbc.Input(id="forecast-days-input", type="number", value=1, min=1, max=90, step=1, className="mb-2"),
+                                dbc.Label("Future Forecast Days:"),
+                                dbc.Input(id="future-forecast-days-input", type="number", value=1, min=1, max=90, step=1, className="mb-2"),
                             ])
                         ], style=card_style),
                         dbc.Button("🔮 Predict", id="predict-button", color="success", className="w-100 mb-2", disabled=True),
